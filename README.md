@@ -1,138 +1,114 @@
-# STOP/Djvu Ransomware Decryptor
+# STOP/Djvu Decryptor & Recovery Tool
 
-A command-line tool to recover files encrypted by the STOP/Djvu ransomware family — **offline key variant only**.
+Decrypt or partially recover files encrypted by [STOP/Djvu ransomware](https://en.wikipedia.org/wiki/STOP/Djvu_ransomware) (.iisa, .djvu, .stop, .peet, .domn, and [many more](https://id-ransomware.malwarehunterteam.com/identify.php)).
 
----
+> **Note:** The Emsisoft key API (`decrypter.emsisoft.com`) is no longer available. This tool works **fully offline** — no internet connection needed.
 
-## How It Works
+## Two Modes
 
-STOP/Djvu uses two encryption modes:
+### 1. Full Decrypt (with private key)
 
-| Key Type | Personal ID Ends With | Can Decrypt? |
-|----------|-----------------------|--------------|
-| **Offline** | `t1` | **Yes** — this tool handles it |
-| Online | anything else | No — unique per-victim, not recoverable |
-
-For offline-key victims, this tool:
-
-1. Reads the 40-character **Personal ID** from the encrypted file's footer
-2. Fetches the matching **RSA-2048 private key** from the [Emsisoft decryption API](https://decrypter.emsisoft.com)
-3. Decrypts the **RSA-OAEP block** embedded in the file to extract the UUID
-4. Derives the **Salsa20 key and nonce** from the UUID
-5. Decrypts up to the first 150 KB of the file (only the encrypted portion), then writes the recovered file
-
-Keys are cached in memory so batch runs avoid redundant API requests.
-
----
-
-## Requirements
-
-- Python 3.6+
-- Internet access (to reach the Emsisoft key API)
-
-Install dependencies:
+If you have the RSA private key matching the Personal ID in your files, every file is restored **100% identical** to the original.
 
 ```bash
-pip install pycryptodome requests
+# Single file
+python decrypt_stopdjvu.py photo.jpg.iisa --key key.xml
+
+# Batch folder
+python decrypt_stopdjvu.py infected_folder/ output/ --key key.xml
+python decrypt_stopdjvu.py infected_folder/ output/ --key key.xml --extension .iisa --quiet
 ```
 
----
+The key file can be **.NET XML** (`<RSAKeyValue>`), **Emsisoft JSON**, or **PEM** format.
+
+Without `--key`, the script prints the Personal ID so you know which key you need.
+
+### 2. Partial Recovery (without key)
+
+STOP/Djvu only encrypts the **first ~150 KB** of each file. For files larger than that, most of the content is intact and can be recovered without any key.
+
+```bash
+# Single file
+python decrypt_stopdjvu.py photo.jpg.iisa --recover
+
+# Batch folder
+python decrypt_stopdjvu.py infected_folder/ output/ --recover
+
+# Better color accuracy for JPEGs (use a normal photo from the same camera)
+python decrypt_stopdjvu.py infected_folder/ output/ --recover --ref normal_photo.jpg
+```
+
+**Supported formats:**
+
+| Format | Recovery | Notes |
+|--------|----------|-------|
+| JPEG | ~88-96% | Missing top rows filled with mirror-reflect inpainting. `--ref` improves color accuracy. |
+| MP4/MOV | ~95%+ | First few seconds lost. Video index (moov atom) must be at end of file. |
+| MP3 | ~95%+ | Beginning of song lost. |
+| ZIP/DOCX/XLSX/PPTX | Varies | Files whose data is past the encrypted region are extracted (CRC-verified). |
+
+### How the Encryption Works
+
+```
+[5-byte salt] [Salsa20-encrypted first 150 KB] [plaintext rest] [256-byte RSA block] [Personal ID] [marker]
+```
+
+- A random UUID is generated per file
+- The UUID is encrypted with RSA-2048 OAEP and stored in the footer
+- `UUID[:32]` = Salsa20 key, `UUID[:8]` = nonce
+- Only the first 153,600 bytes of content are encrypted
+- **Without the RSA private key, the Salsa20 key cannot be recovered** — full decryption is mathematically impossible
+- Recovery mode salvages the unencrypted portion (everything after the first 150 KB)
+
+### Offline vs Online Keys
+
+- **Offline key** (Personal ID ends with `t1`): The same RSA key pair is shared across all victims infected during a period without internet. If the key is known, all files with that ID can be decrypted.
+- **Online key**: A unique RSA key pair per victim. Only the attacker's server had the private key.
+
+## Install
+
+```bash
+pip install pycryptodome numpy pillow
+```
+
+Or use [uv](https://docs.astral.sh/uv/) (dependencies are declared inline):
+
+```bash
+uv run decrypt_stopdjvu.py photo.jpg.iisa --recover
+```
 
 ## Usage
 
-### Single File
+```
+usage: decrypt_stopdjvu.py [-h] [--key FILE] [--recover] [--ref FILE]
+                           [--extension EXT] [--overwrite] [--quiet]
+                           input [output]
+
+positional arguments:
+  input            encrypted file (.iisa etc.) or folder
+  output           output file or folder (optional)
+
+options:
+  --key FILE       RSA private key: .NET XML, Emsisoft JSON, or PEM
+  --recover        partial recovery without key (JPEG/MP4/MP3/ZIP)
+  --ref FILE       normal JPEG from same camera (better colors, with --recover)
+  --extension EXT  folder mode: filter by extension
+  --overwrite      folder mode: overwrite existing output files
+  --quiet, -q      folder mode: suppress per-file output
+```
+
+## Tests
 
 ```bash
-# Auto-detect output filename (strips ransomware extension)
-python decrypt_stopdjvu.py photo.jpg.iisa
-
-# Specify output path
-python decrypt_stopdjvu.py photo.jpg.iisa output/photo.jpg
+uv run --with numpy --with pillow --with pycryptodome python test_decrypt.py
+uv run --with numpy --with pillow --with pycryptodome python test_recover.py
 ```
-
-### Batch Folder (Recursive)
-
-```bash
-# Decrypt all detected files; output saved to infected_folder/decrypted/
-python decrypt_stopdjvu.py infected_folder/
-
-# Specify output folder
-python decrypt_stopdjvu.py infected_folder/ recovered_folder/
-
-# Filter by specific extension
-python decrypt_stopdjvu.py infected_folder/ recovered_folder/ --extension .iisa
-
-# Overwrite existing output files
-python decrypt_stopdjvu.py infected_folder/ recovered_folder/ --overwrite
-
-# Suppress per-file output, show summary only
-python decrypt_stopdjvu.py infected_folder/ recovered_folder/ --quiet
-```
-
-### Arguments
-
-| Argument | Description |
-|----------|-------------|
-| `input` | Encrypted file or folder |
-| `output` *(optional)* | Output file or folder. Defaults to stripping the ransomware extension (file mode) or `<input>/decrypted/` (folder mode) |
-| `--extension EXT` | Folder mode: scan only files with the given extension (e.g. `.iisa`) |
-| `--overwrite` | Folder mode: replace already-decrypted output files |
-| `--quiet`, `-q` | Folder mode: print summary only, suppress per-file progress |
-
----
-
-## Supported Extensions
-
-The tool recognises the following STOP/Djvu extensions and will also detect unlisted variants via the binary file marker:
-
-`.iisa` `.djvu` `.stop` `.peet` `.domn` `.karl` `.nesa` `.gero` `.boot` `.noos`
-`.kuus` `.reco` `.btos` `.reha` `.meds` `.kvag` `.npsg` `.topi` `.cosd` `.ioqa`
-`.ygkz` `.qlkm` `.coos` `.orkf` `.oori` `.oopu` `.ooii` `.mmvb` `.maak` `.fatp`
-`.repp` `.nobu` `.rigj` `.robm` `.reptm` `.tirp` `.darj` `.dewd` `.pahd` `.cdmx`
-
----
-
-## Output Examples
-
-**Single file — success:**
-```
-[*] File input : photo.jpg.iisa
-[*] File output: photo.jpg
-[*] STOP/Djvu marker: found
-[*] Personal ID: 6Qk2oExamplePersonalIDHere123456t1
-[+] Offline key detected (ends with 't1') - decryption possible!
-[*] Fetching RSA key from Emsisoft API...
-[+] RSA private key found.
-[+] Decrypted UUID: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-[+] Success! File saved: photo.jpg (2,048,000 bytes)
-```
-
-**Batch folder — summary:**
-```
-============================================================
-DONE - Total: 47 file(s)
-  [+] Succeeded: 43
-  [~] Skipped  : 2
-  [-] Failed   : 2
-============================================================
-```
-
----
-
-## Limitations
-
-- **Online-key files cannot be decrypted.** If your Personal ID does not end with `t1`, recovery is not possible with this tool.
-- **Emsisoft API availability required.** The tool contacts `decrypter.emsisoft.com` to retrieve the private key. Without internet access or if the key is not in Emsisoft's database, decryption will fail.
-- **Partial encryption.** STOP/Djvu only encrypts the first 150 KB of each file. Files are restored intact but are not "re-encrypted" — the original bytes up to that boundary are what get recovered.
-
----
-
-## Compatibility
-
-Tested on **Windows**, **macOS**, and **Linux** with Python 3.6 and above.
-
----
 
 ## Credits
 
-RSA private keys are provided by [Emsisoft](https://www.emsisoft.com) via their public STOP/Djvu decryption API. This tool is a standalone client for that service.
+- Original script: [world-empty/stopdjvu-decryptor](https://github.com/world-empty/stopdjvu-decryptor)
+- STOP/Djvu file format research: [BleepingComputer](https://www.bleepingcomputer.com/news/security/stop-ransomware-installing-password-stealing-trojans-on-victims/), [Emsisoft](https://www.emsisoft.com/en/ransomware-decryption/stop-djvu/)
+
+## License
+
+MIT
